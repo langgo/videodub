@@ -1,0 +1,31 @@
+{
+  "url": "https://www.youtube.com/shorts/QLu_ZsRc_G0",
+  "id": "QLu_ZsRc_G0",
+  "title": "Covering 10 points, a surprisingly tricky puzzle.",
+  "uploader": "3Blue1Brown",
+  "downloaded_at": "2026-11-29T11:00:05.485133+00:00",
+  "file": "covering-10-points.mp4",
+  "sha256": "da5702e7487660b39ea8198b0ed0b60711f7ee780dae0f48fa5b65a1d35aec95",
+  "media": {
+    "programs": [],
+    "stream_groups": [],
+    "streams": [
+      {
+        "codec_name": "av1",
+        "codec_type": "video",
+        "width": 1080,
+        "height": 1920
+      },
+      {
+        "codec_name": "aac",
+        "codec_type": "audio",
+        "sample_rate": "44100",
+        "channels": 2
+      }
+    ],
+    "format": {
+      "duration": "38.243265",
+      "size": "1696168"
+    }
+  }
+}

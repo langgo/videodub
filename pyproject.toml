@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "videodub-local"
+version = "0.1.1"
+description = "Local English-to-Mandarin video dubbing and subtitles"
+readme = "README.md"
+requires-python = ">=3.11"
+keywords = ["dubbing", "subtitles", "video translation", "mandarin", "pytorch"]
+
+[project.optional-dependencies]
+download = ["yt-dlp[default]>=2026.11.23"]
+test = ["numpy", "scipy", "praat-parselmouth==0.4.7"]
+mps = [
+    "torch==2.10.0",
+    "torchaudio==2.10.0",
+    "transformers==5.24.1",
+    "accelerate>=1.12,<2",
+    "librosa>=0.11,<1",
+    "praat-parselmouth==0.4.7",
+    "sherpa-onnx==2.0.3",
+]
+cpu = [
+    "torch==2.10.0",
+    "torchaudio==2.10.0",
+    "transformers==5.24.1",
+    "accelerate>=1.12,<2",
+    "librosa>=0.11,<1",
+    "praat-parselmouth==0.4.7",
+    "sherpa-onnx==2.0.3",
+]
+cuda = [
+    "torch==2.10.0",
+    "torchaudio==2.10.0",
+    "transformers==5.24.1",
+    "accelerate>=1.12,<2",
+    "librosa>=0.11,<1",
+    "praat-parselmouth==0.4.7",
+    "sherpa-onnx==2.0.3",
+]
+
+[project.scripts]
+videodub = "videodub.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["videodub*"]
+namespaces = true
+
+[tool.uv]
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }, { extra = "mps" }]]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128", extra = "cuda", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }]
+torchaudio = [{ index = "pytorch-cu128", extra = "cuda", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true

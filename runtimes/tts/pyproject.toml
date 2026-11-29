@@ -1,0 +1,23 @@
+[project]
+name = "videodub-voice-runtime"
+version = "0.1.0"
+requires-python = ">=3.13,<3.14"
+dependencies = ["qwen-tts==0.1.1"]
+
+[project.optional-dependencies]
+mps = ["torch==2.10.0", "torchaudio==2.10.0"]
+cpu = ["torch==2.10.0", "torchaudio==2.10.0"]
+cuda = ["torch==2.10.0", "torchaudio==2.10.0"]
+
+[tool.uv]
+package = false
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }, { extra = "mps" }]]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128", extra = "cuda", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }]
+torchaudio = [{ index = "pytorch-cu128", extra = "cuda", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
