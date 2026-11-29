@@ -1,3 +1,8 @@
+"""提出小幅音高调整，并检查音色和源语调是否退化。
+
+基频以 Hz 表示，调整量以半音表示；不满足保护条件时保留原候选。
+"""
+
 from math import isfinite, log2
 from pathlib import Path
 import wave

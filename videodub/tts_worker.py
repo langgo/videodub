@@ -1,4 +1,9 @@
-"""Local Qwen3-TTS worker, run by the independently locked Python environment."""
+"""独立配音环境中的 Qwen3-TTS 工作进程。
+
+从 stdin 读取 JSON，向 stdout 返回 JSON；模型日志必须去 stderr。
+模型和参考音提示跨请求复用，波形经临时文件交给主进程。
+"""
+
 from contextlib import contextmanager, redirect_stdout
 from collections import OrderedDict
 from copy import deepcopy
@@ -18,6 +23,7 @@ else:
 
 
 class VoicePromptCache:
+    """缓存参考音编码，按模型、音频内容和参考文字识别同一提示。"""
     def __init__(self, *, max_entries: int = 32):
         if max_entries < 1:
             raise ValueError("prompt cache size must be positive")
@@ -38,10 +44,12 @@ class VoicePromptCache:
             if len(self.prompts) > self.max_entries:
                 self.prompts.popitem(last=False)
         self.prompts.move_to_end(key)
+        # 推理可能修改提示中的对象；每次返回副本，缓存本体保持可复用。
         return deepcopy(self.prompts[key])
 
 
 def _timed_prompt(original, timing):
+    """借用节奏参考的编码，但保留原参考音的说话人向量。"""
     return [replace(styled, ref_spk_embedding=base.ref_spk_embedding)
             for base, styled in zip(original, timing, strict=True)]
 
@@ -66,6 +74,7 @@ def _native_stdout_to_stderr():
 
 
 def main(model_path: str, device: str) -> None:
+    """逐条接收请求，懒加载一次模型，回送 JSON 状态及文件中的波形。"""
     protocol = sys.stdout
     model = None
     prompts = VoicePromptCache()
@@ -76,6 +85,7 @@ def main(model_path: str, device: str) -> None:
             if type(non_streaming_mode) is not bool:
                 raise ValueError("non_streaming_mode must be bool")
             with _native_stdout_to_stderr(), redirect_stdout(sys.stderr):
+                # 同时处理 Python print 和原生库 stdout，保护外层 JSON 通信通道。
                 import numpy as np
                 import torch
                 from qwen_tts import Qwen3TTSModel
@@ -91,6 +101,7 @@ def main(model_path: str, device: str) -> None:
                     model = Qwen3TTSModel.from_pretrained(model_path, device_map={"": device}, dtype=dtype,
                                                           attn_implementation="sdpa")
                 torch.manual_seed(request["seed"])
+                # 每条请求重设 seed，候选生成不依赖它此前排在哪个进程队列。
                 limit = int(request.get("max_new_tokens", 2048))
                 # Only a caller that supplies an explicit budget opts into runaway detection.
                 # The default 2048 cap keeps the historical behaviour byte-for-byte.
@@ -119,6 +130,7 @@ def main(model_path: str, device: str) -> None:
                         return result
 
                     if bounded:
+                        # 临时拦截生成结果检查 EOS；finally 恢复原方法，不污染下一请求。
                         talker.generate = record
                     try:
                         options = {"non_streaming_mode": True} if non_streaming_mode else {}

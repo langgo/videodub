@@ -1,4 +1,8 @@
-"""Run native speaker detection outside the interruptible CLI process."""
+"""独立 CPU 进程中的说话人检测。
+
+隔离原生 ONNX 调用，便于主进程中断和回收；stdout 用于返回结构化结果。
+"""
+
 from dataclasses import asdict
 from pathlib import Path
 from subprocess import CalledProcessError, run

@@ -1,4 +1,9 @@
-"""Bounded, same-speaker speech recovery without changing the translated facts."""
+"""对已完成的配音做有限的原稿完整文本恢复。
+
+保持同一说话人和已校验稿件，比较读回、时长与声学指标；
+有未完成句段时跳过此阶段，不能用它代替正常配音和最终验收。
+"""
+
 from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,6 +29,7 @@ POLICY = 'full-text-clarity-v2'
 
 
 def recover_clarity(job: Path, models, *, only: set[str] | None = None) -> set[str]:
+    """在配音完整后有限重试原稿完整文本候选，返回实际替换的组 ID。"""
     if not callable(getattr(models, 'synthesize_with_full_text', None)):
         return set()
     release = getattr(models, '_release_text_runtime', None)

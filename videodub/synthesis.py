@@ -1,3 +1,10 @@
+"""中文配音的核心调度、候选恢复、缓存与导出。
+
+建议阅读顺序：DubbingResult → _fit → _render_line → dub → ExportInputs → export。
+dub 为当前句段/配音组生成音频；grouping 在外层决定是否扩大分组。
+内部时间用微秒，音频处理用 PCM 帧；缓存版本与生成种子版本独立维护。
+"""
+
 from dataclasses import asdict, dataclass, replace
 from contextlib import contextmanager
 from hashlib import sha256
@@ -17,7 +24,10 @@ import wave
 from .media import (CHANNELS, SAMPLE_RATE, SAMPLE_WIDTH, AudioPlacement, _ffmpeg, _read_pcm, _sample, _wav_length,
                     extract_audio, mux, render_audio)
 from .mix_preview import OBSERVATION_PAD_US, mixed_boundaries, preferred_shift as _preferred_shift
-from .pitch_calibration import MAX_IDENTITY_REGRESSION, MAX_SOURCE_CONTOUR_REGRESSION_ST, calibration_safe, median_error, proposal_steps, shift_pitch
+from .pitch_calibration import (
+    MAX_IDENTITY_REGRESSION, MAX_SOURCE_CONTOUR_REGRESSION_ST,
+    calibration_safe, median_error, proposal_steps, shift_pitch,
+)
 from .project import Line, _checked_path, digest, load_lines, load_source, read_json, slice_pcm, write_json
 from .pronunciation import PronunciationLexicon
 from .prosody import PitchProfile, contour_distance
@@ -31,6 +41,7 @@ from .tts_process import VoiceFrameBudgetError, frame_budget, retryable_runtime_
 from .readback_text import compare_readback, compare_readback_variants, punctuation_only
 from .grouping import GROUPS_FILE, group_lines, read_group_data
 
+# tempo 是对原生 TTS 音频的变速倍率，不是中文的每秒字数。
 MIN_TEMPO = 0.90
 PREFERRED_MAX_TEMPO = 1.15
 MAX_TEMPO = 1.50
@@ -38,6 +49,7 @@ CACHE_VERSION = 6  # Retire duration expansions made before the source-only text
 FAILURE_KEY_VERSION = "failure-v7"  # Immutable pause plans replace unconstrained punctuation rewriting.
 RETRANSLATION_VERSION = 7
 QUALITY_RECOVERY_VERSION = 'quality-recovery-v7'
+# 缓存策略升级与随机种子分开：同一原稿的初始候选不用随缓存版本改变。
 SYNTHESIS_SEED_VERSION = 3
 CAPPED_SHORTEN_FRACTIONS = (0.90, 0.82, 0.75, 0.67)
 MIN_STYLE_REFERENCE_US = 2_000_000
@@ -52,6 +64,7 @@ ALIGNER_FRAME_US = 80_000
 
 
 class DubbingError(ValueError):
+    """本轮仍有句段未解决；issues 按 ID 记录原因，供外层合段和续跑使用。"""
     def __init__(self, issues: dict[str, str], *, remaining=False):
         self.issues = dict(issues)
         self.remaining = remaining
@@ -59,12 +72,14 @@ class DubbingError(ValueError):
 
 
 class _TempoError(ValueError):
+    """原生语音无法在指定语速范围内适配；ratio 保留精确值供外层判断。"""
     def __init__(self, ratio: float, max_tempo: float = PREFERRED_MAX_TEMPO):
         self.ratio = ratio
         super().__init__(f"tempo {ratio:.17g} cannot fit at bounded speed [{MIN_TEMPO}, {max_tempo}]")
 
 
 class _CandidateFitError(ValueError):
+    """候选尝试未成功，携带实测时长及可选最佳候选，供下一层恢复决策。"""
     def __init__(self, message: str, measured: list[tuple[str, float]], fallback: dict | None = None):
         self.measured = tuple(measured)
         self.fallback = fallback
@@ -95,6 +110,7 @@ def _prefetched_candidates(models, requests, *, timing_reference: Path | None = 
 
 
 class DubbingModels(Protocol):
+    """配音需要的模型接口；完整文本和预取等可选能力在调用处另行检查。"""
     voice_identity: str
 
     def synthesize(self, text: str, reference: Path, ref_text: str, output: Path, seed: int,
@@ -109,10 +125,17 @@ class DubbingModels(Protocol):
 
 @dataclass(frozen=True)
 class DubbingResult:
+    """一份已保存、可按指纹复核的配音结果。
+
+    text/spoken 是字幕稿和朗读稿；pcm 是相对任务目录的音频路径。
+    tempo 是对原生合成音频的变速倍率，duration_us 是实际音频时长。
+    notes/deviation 保留恢复方式或偏差，不能把最佳候选当作质量通过。
+    """
     id: str
     key: str
     pcm: str
     pcm_sha256: str
+    # 字幕/朗读文本与实际送给模型的 tts_input 分开，避免把同音提示写入字幕。
     text: str
     spoken: str
     ref_id: str
@@ -141,6 +164,7 @@ class DubbingResult:
     pauses: dict | None = None
     deviation: dict | None = None
     reference_tempo: float | None = None
+    # 记录上限切换恢复缓存的来源，不应按当前调用的上限猜测旧缓存键。
     tempo_recovery_cap: float | None = None
 
 
@@ -176,6 +200,11 @@ def _allows_local_reference(line: Line, manifest: dict) -> bool:
 
 
 def _line_key(line: Line, manifest: dict, job: Path, backend: str, *, version: int = CACHE_VERSION) -> str:
+    """由当前稿件、参考音和模型身份派生内容键。
+
+    缓存键使用当前缓存版本；生成 seed 另传固定种子版本。
+    两者分开，避免只升级缓存策略就改变原始候选的随机序列。
+    """
     _, text, ref_hash = _reference(line, manifest, job)
     stems = manifest["assets"]
     factors = [version, backend, asdict(line), text, ref_hash, stems["vocals.wav"], stems["background.wav"],
@@ -226,6 +255,7 @@ def _read_result(job: Path, key: str) -> DubbingResult | None:
 
 def _cached_in_window(job: Path, line: Line, key: str, limit: Span, *, indexed_key: str | None = None
                       ) -> DubbingResult | None:
+    """寻找合法的缓存变体，并确认其输入身份和可用时间窗。"""
     options = []
     active = indexed_key
     if active is None and (job / 'dubs.json').is_file():
@@ -320,15 +350,21 @@ def _pitch_penalty(source: PitchProfile | None, dubbed: PitchProfile | None,
 def _fit(raw: Path, speech: Span, duration_us: int, dest: Path, *, capacity_us: int | None = None,
          max_tempo: float = PREFERRED_MAX_TEMPO
          ) -> tuple[float, int, bool]:
+    """把局部发声范围适配到时间窗，返回变速倍率、实际微秒时长及偏短标记。
+
+    speech 是 raw 内的相对时间；duration_us 是目标窗口长度。
+    只保留已测出的发声范围，再变速并复核实际帧数，不截尾词强行达标。
+    """
     if type(max_tempo) not in (int, float) or not isfinite(max_tempo) or not MIN_TEMPO <= max_tempo <= MAX_TEMPO:
         raise ValueError('maximum tempo must be finite and between 0.90 and 1.50')
     target = _sample(duration_us)
     capacity = target if capacity_us is None else _sample(capacity_us)
     a, b = _sample(speech.start_us), _sample(speech.end_us)
+    # a/b/native/target 都是 PCM 帧数，而不是微秒或双声道数组元素数。
     native = b - a
     if target <= 0 or not 0 <= a < b <= _wav_length(raw):
         raise ValueError("synthesized speech boundary is outside the source samples")
-    ratio = native / target
+    ratio = native / target  # >1 需要加速；过短时只靠变速可能无法补满窗口。
     if ratio > max_tempo or target - native / MIN_TEMPO > _sample(2 * P95_LIMIT_US):
         raise _TempoError(ratio, max_tempo)
     if abs(native - target) <= 1:
@@ -336,6 +372,7 @@ def _fit(raw: Path, speech: Span, duration_us: int, dest: Path, *, capacity_us: 
         tempo = 1.0
     else:
         # atempo's actual endpoint is measured; no tail is cut to force a fit.
+        # 480帧约10ms，留出编码/滤镜尾部的实测余量，最后仍以输出帧数判断。
         tempo = min(max_tempo, max(MIN_TEMPO, native / max(1, target - 480)))
         _ffmpeg("-i", raw, "-af", f"atrim=start_sample={a}:end_sample={b},asetpts=PTS-STARTPTS,atempo={tempo:.9f}",
                 "-c:a", "pcm_s16le", dest)
@@ -419,7 +456,10 @@ def _quietest_frame(audio: Path, center: int, radius: int) -> int:
 
 def _fit_with_pauses(raw: Path, speech: Span, width_us: int, cuts: list[tuple[int, int]], dest: Path,
                      *, max_added_us: int | None = None) -> dict | None:
-    """Fill a window longer than the speech by pausing at clause boundaries."""
+    """在已有且可对齐的分句停顿中补时间。
+
+    先在允许范围内放慢，再分配静音；超出停顿预算或找不到合法位置返回 None。
+    """
     if not cuts:
         return None
     a, b = _sample(speech.start_us), _sample(speech.end_us)
@@ -443,6 +483,7 @@ def _fit_with_pauses(raw: Path, speech: Span, width_us: int, cuts: list[tuple[in
     if gap <= 0 or (added_cap is not None and gap > added_cap):
         return None
     positions = []
+    # 在已有气口附近找低能量位置插静音，避免按字数在有声帧中任意切开。
     for end_before, start_after in cuts:
         middle = (_sample(end_before) + _sample(start_after)) / 2
         positions.append(_quietest_frame(slowed, round((middle - a) / tempo), _sample(40_000)))
@@ -584,6 +625,13 @@ def _render_line(line: Line, manifest: dict, job: Path, models: DubbingModels, k
                  keep_best_effort: bool = True, full_text: bool = False,
                  max_tempo: float = PREFERRED_MAX_TEMPO,
                  cache_recovery_cap: float | None = None) -> DubbingResult:
+    """为一个句段或配音组生成、核验并发布候选。
+
+    先保护数字和术语，再比较参考音、合成时长、AAC 边界和声学评分。
+    普通模式尝试原稿、长度变体、断句和节奏参考；full_text 仅跑原稿候选。
+    成功发布不可变音频/结果目录；失败信息交给 dub 决定下一步恢复。
+    """
+    # ① 检查稿件：独立字母/数字与普通中文分别处理，保护原文明确声明的值。
     letter = letter_sequence(line.en)
     literal = letter or decimal_utterance(line.en) or number_utterance(line.en)
     list_reading = numeric_list_reading(line.zh) if numeric_list_reading(line.en) else ''
@@ -606,6 +654,7 @@ def _render_line(line: Line, manifest: dict, job: Path, models: DubbingModels, k
         raise ValueError(f"translation changes an explicit source decimal: {', '.join(decimals)}")
     if list_reading:
         decimals = explicit_source_decimals(line.zh)
+    # ② 准备参考音与固定候选种子；后续所有尝试仍围绕这一句/组的原声。
     ref, ref_text, ref_hash = _reference(line, manifest, job)
     seed = int(_line_key(line, manifest, job, models.voice_identity, version=SYNTHESIS_SEED_VERSION)[:8], 16)
     duration = line.source_span.end_us - line.source_span.start_us
@@ -629,6 +678,7 @@ def _render_line(line: Line, manifest: dict, job: Path, models: DubbingModels, k
         best = None
         best_slack = None
         best_outlier = None
+        # 三类候选分别保存：原窗内、借用安全空白、允许的对齐异常。
         outlier_trials = {}
         slack_trials = {}
         baseline = {}
@@ -655,7 +705,10 @@ def _render_line(line: Line, manifest: dict, job: Path, models: DubbingModels, k
                         "text": text, "candidate": candidate, "mode": mode, "ref_hash": chosen_ref_hash,
                         "target_units": target_units}
 
+        # ③ 按模式安排有限尝试，先决定本轮文本、参考音和种子，再生成音频。
         ordinary_stages = 3 if source_retranslation else 5
+        # stage=0 是原稿；中间阶段尝试长度变体；其后是断句和节奏参考。
+        # full_text 的这次调用只试原稿，避免把另一轮恢复展开成无限递归。
         punctuate = getattr(models, 'punctuate_for_speech', None)
         has_punctuation = callable(punctuate) and literal is None
         punctuation_stage = ordinary_stages if has_punctuation else None
@@ -779,6 +832,7 @@ def _render_line(line: Line, manifest: dict, job: Path, models: DubbingModels, k
             # Bound each candidate by the safe window so a runaway generation is discarded early
             # instead of running to the 2048-frame cap. Normal speech ends well inside this budget.
             budget = frame_budget(limit.end_us - limit.start_us)
+            # ④ 候选路径：合成 → 对齐 → 时长适配 → AAC试混音 → 声学排序。
             requests = [(tts_input, round_refs[i % len(round_refs)][1], round_refs[i % len(round_refs)][2],
                          root / f"raw-{stage * 4 + i}.wav", paired_seed, budget) for i, paired_seed in enumerate(seeds)]
             with _prefetched_candidates(models, requests, timing_reference=timing_reference, full_text=full_text) as wait:
@@ -932,6 +986,7 @@ def _render_line(line: Line, manifest: dict, job: Path, models: DubbingModels, k
                             pass
             if best is not None:
                 break
+        # ⑤ 决定可发布结果；没有合格候选时，携带实测原因交给外层恢复。
         if best is None:
             best, reference_trials = best_slack, slack_trials
         if best is None:
@@ -1067,10 +1122,14 @@ def _fallback_result(line: Line, manifest: dict, job: Path, models: DubbingModel
 def dub(lines: list[Line], job: Path, models: DubbingModels, *, only: set[str] | None = None,
         batch_size: int | None = None, retry_failed: bool = False, strict: bool = False,
         max_tempo: float = PREFERRED_MAX_TEMPO) -> list[DubbingResult]:
-    """Dub every line. Unless strict, a line that cannot meet the timing window is
-    still placed from its closest candidate and flagged as best_effort."""
+    """按当前分组生成音频，并逐句保存 dubs.json 检查点。
+
+    先核对缓存，再选择本轮任务；普通候选失败后尝试完整文本和原文重译。
+    strict 禁止最佳候选落位；非严格模式保留偏差，整片合段由 grouping 处理。
+    """
     if type(max_tempo) not in (int, float) or not isfinite(max_tempo) or not MIN_TEMPO <= max_tempo <= MAX_TEMPO:
         raise ValueError('maximum tempo must be finite and between 0.90 and 1.50')
+    # ① 读取并核对源片身份，计算每组可使用的安全时间范围。
     manifest = load_source(job)
     limits = safe_windows(lines, manifest["duration_us"])
     ids = [line.id for line in lines]
@@ -1082,6 +1141,7 @@ def dub(lines: list[Line], job: Path, models: DubbingModels, *, only: set[str] |
     checkpoint = job / "dubs.json"
     identity = models.voice_identity
     previous = read_json(checkpoint) if checkpoint.is_file() else {}
+    # checkpoint 只索引当前活跃结果；磁盘上保留的旧目录不代表可以继续复用。
     if previous.get("backend") != identity:
         previous = {}
     previous_issues = previous.get("issues", {})
@@ -1107,8 +1167,10 @@ def dub(lines: list[Line], job: Path, models: DubbingModels, *, only: set[str] |
     if not isinstance(previous_quality_keys, dict):
         previous_quality_keys = {}
     quality_keys, quality_done, tempo_caps = {}, {}, {}
+    # ② 为每组建立内容键，区分可复用结果、待重试结果和条件未变的失败。
     for line in lines:
         try:
+            # 先验证缓存，再决定是否重试；失败还额外绑定时间窗、读音和恢复策略。
             base_key = _line_key(line, manifest, job, identity)
             key, cached = _pronunciation_cache(job, line, base_key, limits[line.id], lexicon)
             quality_keys[line.id] = _key([QUALITY_RECOVERY_VERSION, RETRANSLATION_VERSION, key,
@@ -1159,6 +1221,8 @@ def dub(lines: list[Line], job: Path, models: DubbingModels, *, only: set[str] |
                 repairs_done[line.id] = repair_keys[line.id]
 
     def save_checkpoint() -> None:
+        """保存当前活跃结果、失败和未完成 ID；旧音频文件不等于当前活跃结果。"""
+        # 未处理 ID 单独列在 pending，Ctrl+C 不应把它们写成内容失败。
         data = {"backend": identity, "results": {id_: results[id_].key for id_ in ids if id_ in results},
                 "issues": issues, "issue_keys": {id_: failure_keys[id_] for id_ in issues if id_ in failure_keys},
                 "pending": [id_ for id_ in ids if id_ not in results and id_ not in issues]}
@@ -1172,6 +1236,8 @@ def dub(lines: list[Line], job: Path, models: DubbingModels, *, only: set[str] |
         write_json(checkpoint, data)
 
     def render(line: Line) -> DubbingResult:
+        """单组恢复调度：普通候选 → 完整文本 → 按原文重译 → 可选最佳候选。"""
+        # ③ 单组恢复在这里闭环；其他已就绪组不随本组的候选失败重新生成。
         id_ = line.id
         key, limit = keys[id_], limits[id_]
         new_repair = id_ in repair_keys and id_ not in repairs_done
@@ -1278,6 +1344,7 @@ def dub(lines: list[Line], job: Path, models: DubbingModels, *, only: set[str] |
     def lenient() -> int:
         return sum("best_effort" in result.notes for result in results.values())
 
+    # ④ 汇总本轮选择后逐组执行，每次完成立即保存，下一次运行先复用这些结果。
     selected = [line for line in lines if (line.id not in results or line.id in retrying_cache)
                 and (only is None or line.id in only)
                 and (only is not None or retry_failed or line.id not in cached_failures
@@ -1287,6 +1354,7 @@ def dub(lines: list[Line], job: Path, models: DubbingModels, *, only: set[str] |
     for line in selected:
         if line.id in retrying_cache:
             results.pop(line.id, None)
+    # 先落盘 pending，再逐句生成并保存，长任务中断后可从最后完成的句段继续。
     errors = {}
     save_checkpoint()
     workers = getattr(models, "voice_workers", 1)
@@ -1405,6 +1473,7 @@ def _reconcile_readback_gaps(cues: list[Cue], placements: list[AudioPlacement]) 
 
 def _observe(track: Path, placements: list[AudioPlacement], results: list[DubbingResult], duration: int,
              models: DubbingModels, scratch: Path, *, checkpoint: Path | None = None) -> tuple[list[Cue], list[dict]]:
+    """从最终解码音轨测量每组中文发声位置和读回文字，生成字幕及审核疑点。"""
     cues, issues = [], []
     if checkpoint is not None:
         checkpoint.mkdir(parents=True, exist_ok=True)
@@ -1513,6 +1582,12 @@ def _placement(line: Line, spoken: str, pcm: Path, leading_us: int, window: Span
 
 @dataclass(frozen=True)
 class ExportInputs:
+    """导出开始时封存的输入字节，而不是仅保存文件路径。
+
+    segments/dubs/groups 在整个导出中保持同一版本；groups 可不存在。
+    读回和发布前重新检查，拒绝在输入变化后把旧音频套到新稿件上。
+    """
+    # 保存字节内容才能防止“路径没变，稿件已变”的导出竞态。
     segments: bytes
     dubs: bytes
     groups: bytes | None = None
@@ -1529,12 +1604,17 @@ class ExportInputs:
 
     def files(self) -> tuple[tuple[str, bytes], ...]:
         files = (("segments.json", self.segments), ("dubs.json", self.dubs))
-        return files + ((GROUPS_FILE, self.groups),) if self.groups is not None else files
+        return (
+            files + ((GROUPS_FILE, self.groups),)
+            if self.groups is not None
+            else files
+        )
 
     def fingerprints(self) -> dict[str, str]:
         return {name: sha256(data).hexdigest() for name, data in self.files()}
 
     def check_current(self, job: Path) -> None:
+        """同时检查文件内容及分组文件的新增/删除，防止导出输入悄悄变化。"""
         if self.groups is None and (job / GROUPS_FILE).exists():
             raise ValueError('dubbing group plan changed during export')
         for name, data in self.files():
@@ -1544,7 +1624,7 @@ class ExportInputs:
 
 
 def validate_resume(job: Path, previous: Path, *, fingerprints: dict[str, str] | None = None) -> tuple[Path, str]:
-    """Validate a sealed draft without changing the current output or its record."""
+    """只校验同一任务的封存草稿及指纹；通过后才允许复用视频，校验不改交付文件。"""
     try:
         record = read_json(previous / "attempt.json")
     except (OSError, ValueError) as exc:
@@ -1574,10 +1654,16 @@ def validate_resume(job: Path, previous: Path, *, fingerprints: dict[str, str] |
 def export(job: Path, models: DubbingModels, *, save_video: Callable[[Path], None] | None = None,
            resume_from: Path | None = None, save_readback: Callable[[Path], None] | None = None,
            inputs: ExportInputs | None = None) -> Path:
+    """生成或复用草稿，读回成片音轨并输出双语字幕。
+
+    英文字幕使用原始句段，中文使用实际配音组；全程绑定 ExportInputs。
+    返回产物目录，save_video/save_readback 回调用于记录阶段性产物。
+    """
     manifest = load_source(job)
     inputs = inputs if inputs is not None else ExportInputs.read(job)
     fingerprints = inputs.fingerprints()
     original_lines = load_lines(job, snapshot=inputs.segments)
+    # 配音可按组合行处理，但英文字幕仍需要全部原始行与原时间窗。
     groups = read_group_data(job, snapshot=inputs.groups) if inputs.groups is not None else None
     lines = group_lines(original_lines, groups['groups'] if groups is not None else None)
     index = read_json(job / "dubs.json", snapshot=inputs.dubs)

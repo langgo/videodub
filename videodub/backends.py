@@ -1,3 +1,9 @@
+"""本地模型适配层，统一识别、对齐、翻译、配音和声学评分接口。
+
+LocalModels 按需加载模型；磁盘权重缓存与内存模型缓存是两回事。
+TTS 通过 tts_process 调用独立 Python 环境，保持依赖版本隔离。
+"""
+
 from dataclasses import dataclass
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -117,6 +123,7 @@ def _plain_translation_prompt(text: str, glossary: dict[str, str]) -> str:
 
 
 def mandarin_prompt(text: str, *, before: str, after: str, glossary: dict[str, str]) -> str:
+    """只把当前原句送入翻译模型；before 仅供程序接续明确的跨句小数。"""
     text = complete_decimal_prefix(text, before)
     # A valid target wrapper does not prove that the model translated this cue:
     # nearby sentences can replace its meaning. Keep context out of the model
@@ -125,6 +132,11 @@ def mandarin_prompt(text: str, *, before: str, after: str, glossary: dict[str, s
 
 
 class LocalModels:
+    """把第三方模型差异封装为任务层统一接口。
+
+    同一对象内的 cached_property 按需加载和复用权重；不是全局模型单例。
+    磁盘模型缓存、特征缓存与 TTS 子进程提示缓存分别解决不同的重复开销。
+    """
     def __init__(self, cache: Path, *, speakers: int = -1, device: str = "auto", tts_python: Path | None = None,
                  tts_workers: int | None = None) -> None:
         if speakers == 0 or speakers < -1:
@@ -153,6 +165,7 @@ class LocalModels:
         return f"torch-v1:{self.device};" + ";".join(f"{item.repo}@{item.revision}" for item in models) + f";{SEPARATOR};{EMBEDDING};speakers={self.speakers}"
 
     def _snapshot(self, model: ModelRevision) -> Path:
+        """获取固定模型版本的缓存路径；离线模式只查本地，缺失时不下载。"""
         from huggingface_hub import snapshot_download
 
         with activity(f"检查{MODEL_NAMES.get(model.repo, model.repo)}模型缓存，缺失时下载"):
@@ -299,6 +312,7 @@ class LocalModels:
     def _audio_feature(self, kind: str, audio: Path, compute, *parameters):
         # Byte identity also covers a temporary path being rewritten in place.
         # Features are small; bounding this cache avoids retaining every cue in a long video.
+        """按音频内容及任务参数缓存特征，文件同名但内容变化时重新计算。"""
         cache = self.__dict__.setdefault('_audio_features', OrderedDict())
         key = (kind, digest(audio), *parameters)
         if key not in cache:
@@ -309,6 +323,7 @@ class LocalModels:
         return cache[key]
 
     def align_words(self, audio: Path, text: str, language: str) -> list[AlignedWord]:
+        """返回相对传入音频的词级微秒时间；全片窗口偏移由 source_words 等调用方补上。"""
         return list(self._audio_feature('alignment', audio,
                                        lambda: tuple(self._align_words(audio, text, language)), text, language))
 
@@ -343,6 +358,7 @@ class LocalModels:
         return self._load_transformer(TRANSLATOR, AutoModelForCausalLM, AutoTokenizer)
 
     def _release_text_runtime(self, name: str) -> None:
+        # 翻译与改写不同时持有权重，降低当前模型对象的常驻内存开销。
         if self.__dict__.pop(name, None) is not None:
             import gc
 
@@ -401,6 +417,7 @@ class LocalModels:
         return self.translate(source, before='', after='', glossary=glossary)
 
     def translate(self, text: str, *, before: str, after: str, glossary: dict[str, str]) -> str:
+        """单句翻译返回纯中文文本；当前原句与适用术语是模型输入边界。"""
         text = complete_decimal_prefix(text, before)
         prompt = mandarin_prompt(text, before=before, after=after, glossary=glossary)
         raw = self._generate_text(prompt)
@@ -416,7 +433,7 @@ class LocalModels:
         return 8
 
     def translate_many(self, requests: list[dict]) -> list[str]:
-        """Greedy batch decoding; each row keeps its own context and padding never counts as repetition."""
+        """批量生成后逐行清洗、保护数字，并返回项目接口约定的 target 封装。"""
         import torch
         from transformers import RepetitionPenaltyLogitsProcessor
 
@@ -484,6 +501,10 @@ class LocalModels:
         # Recover meaning with the translation model. Combining numeric notes,
         # context and a length target caused the small rewriter to output only digits.
         # Duration adaptation happens afterwards, using measured synthesized speech.
+        """只从英文原句重译，不以失败中文稿为事实来源。
+
+        保留 target_units 以统一恢复接口；翻译阶段不施加字数目标，时长适配随后处理。
+        """
         source = complete_decimal_prefix(line.en, before)
         raw = self._generate_text(_plain_translation_prompt(source, glossary))
         result = (_target_text(raw) or _clean_translation(raw)).strip('“”"')
@@ -495,6 +516,7 @@ class LocalModels:
         return text if len(text.splitlines()) == 1 else ""
 
     def punctuate_for_speech(self, text: str) -> str:
+        """让模型选择合法停顿位置的编号，再由程序插逗号，不让模型自由修改词句。"""
         from .readback_text import clause_pause_positions, punctuation_only
         positions = clause_pause_positions(text)
         if not positions:
@@ -528,6 +550,7 @@ class LocalModels:
         if not self.tts_python.is_file():
             raise VoiceRuntimeError("缺少 Qwen3-TTS Python；按 README 同步 runtimes/tts，或传入 --tts-python。")
         worker = Path(__file__).with_name("tts_worker.py")
+        # 使用独立环境的解释器执行本项目 worker，而不是导入主环境的 qwen_tts。
         command = [str(self.tts_python), "-u", "-X", "utf8", str(worker), str(self._snapshot(TTS)), self.device]
         return VoicePool([command] * self.voice_workers)
 
@@ -537,6 +560,7 @@ class LocalModels:
 
     def synthesize_with_full_text(self, text: str, reference: Path, ref_text: str, output: Path, seed: int,
                                   max_new_tokens: int = MAX_CODEC_FRAMES) -> None:
+        """使用同一文本和原声，尝试 Qwen 的完整文本生成模式。"""
         self._synthesize_with(self._tts, text, reference, ref_text, output, seed, max_new_tokens,
                               non_streaming_mode=True)
 
@@ -548,6 +572,7 @@ class LocalModels:
     def _synthesize_with(self, client, text: str, reference: Path, ref_text: str, output: Path, seed: int,
                          max_new_tokens: int = MAX_CODEC_FRAMES, *, timing_reference: Path | None = None,
                          non_streaming_mode: bool = False) -> None:
+        """通过工作进程取得原始浮点波形，再转换为任务统一使用的 PCM WAV。"""
         if type(non_streaming_mode) is not bool:
             raise ValueError("non_streaming_mode must be bool")
         import numpy as np
@@ -558,6 +583,7 @@ class LocalModels:
             if non_streaming_mode:
                 options["non_streaming_mode"] = True
             rate = client.synthesize(text, reference, ref_text, raw, seed, max_new_tokens, **options)
+            # worker 写的是单声道浮点原始数据；最后再统一采样率、声道和 PCM16 格式。
             pcm = np.fromfile(raw, dtype="<f4")
             if pcm.size and np.isfinite(pcm).all():
                 peak = float(np.max(np.abs(pcm)))

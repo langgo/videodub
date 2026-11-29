@@ -1,4 +1,9 @@
-"""Scoped CLI progress with full diagnostics kept off the normal terminal."""
+"""逐行进度与作用域日志，保留终端滚动历史。
+
+ProgressSession 保存控制台描述符，把第三方输出导向 runtime.log；
+业务进度使用保留的控制台通道，退出时恢复重定向和心跳状态。
+"""
+
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from collections import deque
@@ -160,6 +165,7 @@ def error_summary(error: BaseException) -> str:
 
 
 class ProgressSession:
+    """进度与日志的生命周期作用域；第三方噪音写日志，摘要留在原控制台。"""
     def __init__(self, log_path: Path, *, verbose: bool = False):
         self.log_path = log_path.absolute()
         self.verbose = verbose
@@ -351,6 +357,7 @@ class ProgressSession:
     def __exit__(self, kind, error, tb):
         acquired = False
         try:
+            # 先取消控制台写出并停止心跳，再限时拿锁；中断不能卡在进度渲染上。
             self.stop.set()
             self.console.cancel.set()
             if self.thread is not None:
@@ -423,6 +430,7 @@ def done(*, failed=False):
 
 @contextmanager
 def activity(text):
+    """为当前长操作设置可读标签和耗时；没有进度会话时直接执行上下文。"""
     session = _current.get()
     state, previous, previous_started = None, None, None
     if session is not None:

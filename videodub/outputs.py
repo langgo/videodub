@@ -1,4 +1,9 @@
-"""Source-based task directories and the current deliverable set."""
+"""默认任务命名和当前交付文件的管理。
+
+普通运行直接交付到任务根目录；CurrentOutput 记录捕获的产物和指纹。
+替代视频尚未生成时，失败尝试需要保留上一次交付。
+"""
+
 from pathlib import Path
 from shutil import copyfile
 from tempfile import NamedTemporaryFile
@@ -33,7 +38,7 @@ def default_job(source: str, *, cookies_from_browser: str | None = None) -> Path
 
 
 class CurrentOutput(Iteration):
-    """Publish one current result in the task, with no version directory."""
+    """任务根目录的当前交付，复用 Iteration 的记录格式，但不创建版本子目录。"""
 
     archived = False
 
@@ -88,6 +93,7 @@ class CurrentOutput(Iteration):
             (self.path / "export.json").unlink(missing_ok=True)
 
     def finish(self, status: str, *, errors: tuple[str, ...] = (), findings: tuple[dict, ...] = ()) -> None:
+        """封存本轮结果；未生成替代视频的失败尝试保留先前交付。"""
         if status != "running":
             if "dubbed.mp4" not in self.artifacts and self._previous_video:
                 return

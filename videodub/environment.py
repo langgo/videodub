@@ -1,3 +1,9 @@
+"""设备、推理精度、资源限制和运行环境检查。
+
+先解析 auto/cpu/cuda/mps，再选择 dtype 和配音进程数。
+显式指定 GPU 不静默回退；doctor 检查环境，不下载模型。
+"""
+
 from importlib.util import find_spec
 from pathlib import Path
 from platform import system
@@ -12,6 +18,7 @@ DEVICES = ("auto", "cpu", "cuda", "mps")
 
 
 def resolve_device(requested: str) -> str:
+    """将 auto 解析成实际设备；显式要求不可用的 GPU 时直接报错。"""
     if requested not in DEVICES:
         raise ValueError(f"unsupported device: {requested}")
     if requested == "cpu":
@@ -34,6 +41,7 @@ def resolve_device(requested: str) -> str:
 
 
 def inference_dtype(device: str):
+    """在设备确定后选择推理精度：CPU/MPS 用 float32，CUDA 按硬件选择半精度。"""
     import torch
 
     if device in ("cpu", "mps"):
@@ -122,6 +130,7 @@ def linux_resource_limits(root: Path = Path("/sys/fs/cgroup"), proc: Path = Path
 
 
 def voice_worker_count(device: str, requested: int | None = None) -> int:
+    """按设备和可用资源确定 TTS 进程数；用户显式设置与自动策略分别校验。"""
     if requested is not None:
         if not 1 <= requested <= 4:
             raise ValueError("--tts-workers must be between 1 and 4")
@@ -146,6 +155,7 @@ def voice_worker_count(device: str, requested: int | None = None) -> int:
 
 def voice_python(override: Path | None = None) -> Path:
     # A POSIX venv launcher is a symlink; resolving it loses that environment.
+    """定位独立 TTS 环境的解释器，避免把主环境的依赖版本直接用于配音。"""
     if override is not None:
         return override.expanduser().absolute()
     configured = os.environ.get("VIDEODUB_TTS_PYTHON")
@@ -156,6 +166,7 @@ def voice_python(override: Path | None = None) -> Path:
 
 
 def doctor(*, download: bool = False, device: str = "auto", tts_python: Path | None = None) -> int:
+    """检查依赖、工具和两个环境的设备运算；不加载或下载模型权重。"""
     def check(ok: bool, label: str, hint: str) -> bool:
         print(f"[{'OK' if ok else '缺失'}] {label}" + (f"：{hint}" if not ok else ""))
         return ok

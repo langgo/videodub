@@ -1,4 +1,9 @@
-"""Conservative text equivalence for ASR readback; no phonetic prose matching."""
+"""保守地比较朗读稿与 ASR 读回文本。
+
+数值与部分字母读法可以凭证据等价；普通词语不做普遍同音归并。
+原始误差和规范化证据都保留，避免掩盖真实错读。
+"""
+
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from functools import lru_cache
@@ -55,6 +60,7 @@ def clause_pause_positions(text: str) -> tuple[int, ...]:
 
 @dataclass(frozen=True)
 class ReadbackComparison:
+    """同时保留规范化误差、原始误差和等价证据；numeric_mismatch 表示数值保护失败。"""
     error_rate: float
     raw_error_rate: float
     evidence: tuple[dict, ...]
@@ -63,7 +69,10 @@ class ReadbackComparison:
 
 def compare_readback_variants(expected: str, observed: str, pronunciation_input: str | None = None,
                               *, quantity_reference: str | None = None) -> ReadbackComparison:
-    """Keep original quantities authoritative when evaluating a pronunciation hint."""
+    """比较原稿和读音提示的读回结果，以已校验稿中的数量为准。
+
+    发音提示不能覆盖数值变化；普通词语的听审仍由误差和证据提示。
+    """
     primary = compare_readback(expected, observed)
     if quantity_reference and not primary.numeric_mismatch:
         # The written, validated script carries quantities even when the spoken

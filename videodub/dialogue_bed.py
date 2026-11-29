@@ -1,3 +1,9 @@
+"""在源对白时间范围内抑制残留人声，生成候选背景音。
+
+非对白范围保持原样；频谱处理后的对白范围使用淡入淡出过渡。
+这是背景候选构建，不是“英文必然全部去除”的质量证明。
+"""
+
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -69,7 +75,7 @@ def _suppress(original, speech):
 
 
 def build_dialogue_bed(source: Path, speech: Path, words: Iterable[Span], dest: Path) -> BedEvidence:
-    """Build a candidate background from an aligned speech estimate; do not replace non-dialogue samples."""
+    """仅在源对白范围构建候选背景，非对白样本保持原样，并记录处理范围证据。"""
     import numpy as np
 
     with wave.open(str(source), "rb") as original, wave.open(str(speech), "rb") as foreground:

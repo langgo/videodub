@@ -1,3 +1,9 @@
+"""与模型无关的时间轴数据、字幕格式和起止误差检查。
+
+_us 表示微秒；Span 描述半开区间 [start_us, end_us)。
+字幕使用毫秒，对齐先按 ID 配对，再比较起点和终点。
+"""
+
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -7,6 +13,7 @@ MAX_LIMIT_US = 200_000
 
 @dataclass(frozen=True)
 class Span:
+    """整数微秒的半开区间；时间原点由调用方决定，要求 start_us < end_us。"""
     start_us: int
     end_us: int
 
@@ -18,6 +25,7 @@ class Span:
 
 @dataclass(frozen=True)
 class Cue:
+    """用于字幕或对齐的一条记录，ID 将源时间轴与成片观测对应起来。"""
     id: str
     span: Span
     text: str
@@ -34,6 +42,7 @@ class Cue:
 
 @dataclass(frozen=True)
 class BoundaryDelta:
+    """成片时间减源时间的有符号偏差；正值表示更晚，负值表示更早。"""
     id: str
     start_us: int
     end_us: int
@@ -69,6 +78,7 @@ def _srt_time(ms: int) -> str:
 
 
 def write_srt(cues: Iterable[Cue], duration_us: int) -> str:
+    """排序后生成 SRT；微秒边界转换到毫秒，并拒绝越界或同说话人重叠。"""
     if type(duration_us) is not int or duration_us <= 0:
         raise ValueError("duration must be positive integer microseconds")
     ordered = sorted(_by_id(cues).values(), key=lambda c: (c.span.start_us, c.span.end_us, c.id))
@@ -100,6 +110,7 @@ def _errors(values: Iterable[int]) -> tuple[int | None, int | None]:
 
 
 def check_alignment(source: Iterable[Cue], dubbed: Iterable[Cue]) -> AlignmentReport:
+    """按 ID 对齐源/成片记录，再分别判断起点和终点的 P95 与最大绝对误差。"""
     orig, output = _by_id(source), _by_id(dubbed)
     missing = tuple(id_ for id_ in orig if id_ not in output)
     unexpected = tuple(id_ for id_ in output if id_ not in orig)

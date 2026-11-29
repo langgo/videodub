@@ -1,3 +1,9 @@
+"""当前交付的技术复核与人工审核绑定。
+
+技术通过但没有人工听审为 draft；两者通过才是 passed。
+指纹检查防止旧报告被套用到新视频，声学和读回指标不替代语义听审。
+"""
+
 from dataclasses import asdict, dataclass
 from math import isfinite
 from pathlib import Path
@@ -18,6 +24,7 @@ HUMAN_CHECKS = ("translation_faithful", "subtitles_match", "background_preserved
 
 @dataclass(frozen=True)
 class QualityReport:
+    """技术结果、审核疑点与交付状态；findings 需要听审，errors 会阻止通过。"""
     status: str
     technical: dict[str, bool]
     errors: tuple[str, ...]
@@ -236,6 +243,7 @@ def _audit(job: Path, manual: dict | None) -> QualityReport:
               "the current script, dubbing checkpoint or source differs from the exported version")
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
         errors.append(f"unable to verify export: {exc}")
+    # 没有技术错误仍只是 draft；人工听审与当前产物绑定后才可能是 passed。
     status = "failed" if errors else ("draft" if manual is None else "passed")
     return QualityReport(status, technical, tuple(errors), findings, artifacts, alignment,
                          str(directory.relative_to(job.resolve())) if directory else None, video, normalizations)
@@ -249,6 +257,7 @@ def _persist(job: Path, result: QualityReport) -> QualityReport:
 
 
 def audit(job: Path) -> QualityReport:
+    """复核当前产物并写入 quality.json；它会落盘，不是无副作用的查询。"""
     record = job / "review.json"
     if not job.is_dir():
         raise ValueError(f"job does not exist: {job}")
@@ -260,6 +269,7 @@ def audit(job: Path) -> QualityReport:
 
 
 def review(job: Path, review_path: Path) -> QualityReport:
+    """先校验审核单与当前产物是否绑定，再保存人工审核及最终质量报告。"""
     manual = read_json(review_path)
     result = _audit(job, manual)
     write_json(job / "review.json", manual)

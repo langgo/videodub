@@ -2,6 +2,24 @@
 
 第一次读代码，先看[技术架构](architecture.md)，了解各阶段的输入、产物和进程边界。
 
+## 建议阅读顺序
+
+代码中的中文模块说明、函数文档和关键分支注释沿以下路径组织。先读入口和数据契约，再看候选细节。
+
+| 顺序 | 文件与入口 | 重点理解 |
+| --- | --- | --- |
+| 1 | [timeline.py](../videodub/timeline.py)：`Span`、`Cue`；[project.py](../videodub/project.py)：`Line` | 微秒、时间原点、原稿和朗读稿的区别 |
+| 2 | [cli.py](../videodub/cli.py)：`main` → `_dispatch` → `_generation` | 一条 `run` 命令怎样串起阶段和交付记录 |
+| 3 | [project.py](../videodub/project.py)：`prepare`、`translate`；[source_words.py](../videodub/source_words.py)：`scan_source_words` | 音轨、源词时间轴、参考音和检查点 |
+| 4 | [backends.py](../videodub/backends.py)：`LocalModels` | 本地模型接口、懒加载、权重与特征缓存 |
+| 5 | [synthesis.py](../videodub/synthesis.py)：`DubbingResult` → `_fit` → `_render_line` → `dub` | PCM帧、候选选择、失败恢复、缓存键与生成种子 |
+| 6 | [grouping.py](../videodub/grouping.py)：`group_lines`、`run_automerge` | 怎样扩大时间窗，同时保留原稿和英文字幕 |
+| 7 | [tts_process.py](../videodub/tts_process.py)：`VoicePool`；[tts_worker.py](../videodub/tts_worker.py)：`main` | 串行管道、并发候选、编码步数与进程回收 |
+| 8 | [synthesis.py](../videodub/synthesis.py)：`ExportInputs`、`export`；[media.py](../videodub/media.py)：`mux` | 输入快照、视频时基、混音与成片读回 |
+| 9 | [quality.py](../videodub/quality.py)：`audit`、`review`；[progress.py](../videodub/progress.py)：`ProgressSession` | 草稿/通过状态、指纹绑定和日志作用域 |
+
+阅读配音恢复时可对照 `tests/test_synthesis.py` 和 `tests/test_grouping.py`；阅读文本保护时可对照 `tests/test_readback_text.py`，用具体输入理解失败分支。
+
 ## 代码地图
 
 | 文件或目录 | 职责 |

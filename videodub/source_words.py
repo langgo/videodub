@@ -1,3 +1,9 @@
+"""把有重叠的识别窗口整理成源词时间轴，再按语句和说话人分段。
+
+对齐结果先是片段内的相对时间，本模块加上窗口偏移得到全片时间。
+同一个词的重复观测与原文真正重复的词需要区别处理；疑点保留为审核项。
+"""
+
 from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -14,7 +20,7 @@ from .progress import activity, progress
 CORE_US = 12_000_000
 PAD_US = 1_000_000
 ALIGNER_STEP_US = 40_000
-# Derived cues and references are versioned independently of raw context observations.
+# 原始窗口观测与派生句段/参考音分开版本化，重分段不必重复所有识别。
 SOURCE_TIMELINE_VERSION = 6
 PHRASE_PAUSE_US = 520_000
 PHRASE_TARGET_US = 10_000_000
@@ -28,6 +34,7 @@ SENTENCE_END = re.compile(r"[.!?][\"')\]]*$")
 
 @dataclass(frozen=True)
 class AlignedWord:
+    """一条带微秒边界的词观测；不同阶段需区分窗口内时间和全片时间。"""
     text: str
     start_us: int
     end_us: int
@@ -91,6 +98,7 @@ def _speech_context(audio: Path, models: ContextModels, window: Span, path: Path
             if _word_key(text) != _word_key(" ".join(word.text for word in aligned)):
                 warnings.append({"kind": "source_context_text_mismatch", "span": recorded_window, "text": text})
             for word in restore_display(text, aligned):
+                # align_words 返回局部 WAV 时间，加窗口起点后才是视频时间轴。
                 start, end = window.start_us + word.start_us, window.start_us + word.end_us
                 if start > window.end_us or end > window.end_us + ALIGNER_STEP_US:
                     warnings.append({"kind": "source_word_outside_audio", "span": recorded_window,
@@ -134,7 +142,10 @@ def _match_window_words(left: list[AlignedWord], right: list[AlignedWord]) -> li
 
 def reconcile_source_words(contexts: list[list[AlignedWord]], duration_us: int,
                            *, core_us: int = CORE_US) -> tuple[list[AlignedWord], list[dict]]:
-    """Reconcile complete windows before applying ownership, keeping uncertain evidence."""
+    """按文本顺序与时间匹配重叠窗口的观测，返回源词和边界疑点。
+
+    仅合并同一词的重复观测，保留原文真正重复的词。
+    """
     groups: list[list[tuple[int, AlignedWord]]] = []
     previous: list[int] = []
     issues = []
@@ -193,6 +204,7 @@ def reconcile_source_words(contexts: list[list[AlignedWord]], duration_us: int,
 
 
 def _group_words(words: list[AlignedWord], turns: list[Turn]) -> list[list[AlignedWord]]:
+    """按可靠说话人切换、停顿和句长组织词；尾句宽限避免留下无法翻译的短碎片。"""
     voices = [_speaker(Span(word.start_us, max(word.start_us + 1, word.end_us)), turns) for word in words]
     phrases = []
     current: list[AlignedWord] = []
@@ -230,6 +242,7 @@ def _group_words(words: list[AlignedWord], turns: list[Turn]) -> list[list[Align
             speaker_change = attributed and current_speaker is not None and speaker != current_speaker
             length_cut = elapsed >= PHRASE_TARGET_US and (ending or not can_finish_tail(
                 i, start + PHRASE_TARGET_US + PHRASE_TAIL_US))
+            # 长度切分要让完整句尾有有限宽限，避免切出只有几个词的孤立短窗。
             clause_cut = (gap >= CLAUSE_PAUSE_US and elapsed >= CLAUSE_PREFIX_US
                           and current[-1].text.endswith((",", ";")) and word.text.casefold() in CLAUSE_CONNECTORS
                           and any(w.end_us - word.start_us >= CLAUSE_SUFFIX_US for w in continuation(i)))
@@ -264,6 +277,10 @@ def _speaker(span: Span, turns: list[Turn]) -> tuple[str, bool]:
 def scan_source_words(audio: Path, turns: list[Turn], models: ContextModels, duration_us: int,
                       checkpoint: Path, *, core_us: int = CORE_US, pad_us: int = PAD_US
                       ) -> tuple[list[Line], list[dict], set[str]]:
+    """识别带上下文的窗口并生成全片英文句段。
+
+    返回值依次为 Line 列表、审核问题、不能作为干净参考音的句段 ID 集合。
+    """
     if core_us <= 0 or pad_us < 0 or duration_us <= 0:
         raise ValueError("invalid contextual source timeline")
     cache = checkpoint / f"context-v1-{core_us}-{pad_us}"
@@ -305,6 +322,7 @@ def scan_source_words(audio: Path, turns: list[Turn], models: ContextModels, dur
                 contexts.append([AlignedWord(**row) for row in observed["words"]])
                 progress(i + 1, total, unit="窗口", detail="英文时间轴", task_done=True, reused=reused)
     words, boundary_issues = reconcile_source_words(contexts, duration_us, core_us=core_us)
+    # 原始窗口允许重叠；统一源词之后才切句和选择参考音。
     issues.extend(boundary_issues)
     if not words:
         raise ValueError("no contextual English words were verified in the source")

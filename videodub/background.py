@@ -1,3 +1,9 @@
+"""生成独立的背景音候选作业，保留原任务。
+
+先验证语音估计与原始 PCM 时钟一致，再按源词时间窗处理背景和参考音；
+新候选仍需重新配音、导出和听审。
+"""
+
 from dataclasses import asdict
 from pathlib import Path
 from shutil import copyfile
@@ -112,6 +118,7 @@ def _speech_clock(original: Path, speech: Path, lines) -> list[dict]:
 
 
 def fork_background(base: Path, dest: Path, *, speech: Path | None = None, rnnoise_model: Path | None = None) -> dict:
+    """用已对齐的语音估计创建独立候选任务，不覆盖原任务的音轨或配音。"""
     if (speech is None) == (rnnoise_model is None):
         raise ValueError("select exactly one aligned speech estimate or RNNoise model")
     if dest.is_symlink() or dest.exists():

@@ -1,3 +1,9 @@
+"""命令行调度层：参数解析、阶段顺序、进度和交付状态。
+
+学习时从 main → _dispatch → _generation 阅读。
+本模块组织流程，模型推理在 backends，配音恢复在 synthesis/grouping。
+"""
+
 from argparse import ArgumentParser, Namespace
 from dataclasses import asdict
 from pathlib import Path
@@ -10,7 +16,10 @@ from .background import fork_background
 from .environment import DEVICES, doctor, resolve_device, voice_worker_count
 from .iteration import Iteration
 from .outputs import CurrentOutput, default_job
-from .project import BROWSER_NAMES, check_source, digest, fetch, load_lines, load_source, prepare, read_json, save_lines, translate, validate_download_options, write_json
+from .project import (
+    BROWSER_NAMES, check_source, digest, fetch, load_lines, load_source,
+    prepare, read_json, save_lines, translate, validate_download_options, write_json,
+)
 from .quality import audit, review, review_template
 from .synthesis import DubbingError, ExportInputs, MAX_TEMPO, dub, export, validate_resume
 from .progress import ProgressSession, done, error_summary, message, phase, progress
@@ -19,13 +28,20 @@ from .grouping import load_dubbing_lines, resolve_only, run_automerge
 
 
 def _models(args: Namespace, *, speakers: int = -1) -> LocalModels:
+    """根据命令参数创建模型适配器；权重加载由适配器按需执行。"""
     return LocalModels(args.model_cache, speakers=speakers, device=args.device, tts_python=args.tts_python,
                        tts_workers=args.tts_workers)
 
 
 def _dub_job(args: Namespace, *, require_complete=False, **kwargs):
+    """执行配音并回收工作进程。
+
+    整片任务允许自动合段；指定 only/batch_size 时不扩大处理范围。
+    require_complete 用于 run：配音完整后再进行原稿清晰度恢复。
+    """
     models = _models(args)
     try:
+        # 自动合段可能涉及邻句，因此只在整片运行时启用；局部重录保持选择边界。
         if require_complete or (kwargs.get('only') is None and kwargs.get('batch_size') is None):
             results = run_automerge(args.job, models, retry_failed=getattr(args, 'retry_failed', False),
                                    strict=getattr(args, 'strict', False), max_tempo=MAX_TEMPO)
@@ -48,6 +64,7 @@ def _dub_job(args: Namespace, *, require_complete=False, **kwargs):
 
 
 def _translate_job(job: Path, models: LocalModels) -> None:
+    """加载可选术语表，把译文写回任务；已经填写的译稿由 translate 保留。"""
     load_source(job)
     glossary_path = job / "glossary.json"
     glossary = read_json(glossary_path) if glossary_path.exists() else {}
@@ -57,8 +74,14 @@ def _translate_job(job: Path, models: LocalModels) -> None:
 
 
 def _generation(args: Namespace) -> int:
+    """组织 run/export 的交付生命周期。
+
+    先验证源片和恢复输入，再创建尝试记录；依次准备、翻译、配音、导出、复核。
+    捕获的产物与输入快照一起写入记录，异常时保留已完成检查点。
+    """
     source = args.source if args.command == "run" else None
     archived = args.iterations_dir is not None
+    # 先完成不改任务的校验，避免无效输入影响已有交付记录。
     if source is not None:
         if "://" in source:
             validate_download_options(source, args.cookies_from_browser)
@@ -77,6 +100,7 @@ def _generation(args: Namespace) -> int:
 
     def capture(path: Path) -> None:
         attempt.capture(path)
+        # 视频首次发布时同时记录封存输入，不能用后来改过的稿件描述旧视频。
         if path.name == "dubbed.mp4" and inputs is not None and "segments.json" not in attempt.artifacts:
             for name, content in inputs.files():
                 attempt.capture_input(name, content)
@@ -92,6 +116,7 @@ def _generation(args: Namespace) -> int:
             archive.finish(status, errors=errors, findings=findings)
 
     try:
+        # 业务主线：下载（可选）→ 准备 → 翻译 → 配音 → 导出 → 技术复核。
         downloaded = args.command == "run" and "://" in source
         steps = 6 if downloaded else 5
         offset = 1 if downloaded else 0
@@ -117,6 +142,7 @@ def _generation(args: Namespace) -> int:
         attempt.phase = "export"
         phase("导出视频与字幕", 4 + offset if args.command == "run" else 1, steps if args.command == "run" else 2)
         inputs = ExportInputs.read(args.job)
+        # 导出与回调共用同一份输入快照，字幕读回也绑定该版本。
         output = export(args.job, _models(args), inputs=inputs, save_video=capture,
                         resume_from=getattr(args, "resume_from", None), save_readback=capture)
         for name in ("dubbed.mp4", "en.srt", "zh.srt", "alignment.json", "render.json"):
@@ -134,6 +160,7 @@ def _generation(args: Namespace) -> int:
         message(f"输出目录：{attempt.path}（{status}，详见 REPORT.md）")
         if archive is not None:
             message(f"已归档：{archive.path}")
+        # run 的成功表示已生成草稿；人工听审是否通过仍看 report.status。
         return 2 if report.status == "failed" else 0
     except (Exception, KeyboardInterrupt) as exc:
         for name in ("segments.json", "dubs.json"):
@@ -145,6 +172,7 @@ def _generation(args: Namespace) -> int:
 
 
 def _dispatch(args: Namespace) -> int:
+    """把已经解析的子命令分派到业务函数，返回命令退出码。"""
     if args.command == "doctor":
         return doctor(download=args.download, device=args.device, tts_python=args.tts_python)
     if args.command == "fetch":
@@ -194,6 +222,7 @@ def _dispatch(args: Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI 总入口：参数校验 → 日志作用域 → 分派 → 退出码与环境恢复。"""
     if sys.platform == "win32":
         for stream in (sys.stdout, sys.stderr):
             if hasattr(stream, "reconfigure") and not stream.isatty():

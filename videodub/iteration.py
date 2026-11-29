@@ -1,3 +1,9 @@
+"""可选的版本归档与尝试记录。
+
+Iteration 保存某一次生成的产物、输入快照和报告；普通运行不依赖版本目录。
+CurrentOutput 继承记录逻辑，但将当前交付放在任务根目录。
+"""
+
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -19,6 +25,7 @@ NEXT_BY_PHASE = {
 
 
 class Iteration:
+    """可选归档的一次生成尝试，保存产物指纹、输入快照及结束状态。"""
     archived = True
 
     def __init__(self, path: Path, job: Path, command: str, source: str | None) -> None:

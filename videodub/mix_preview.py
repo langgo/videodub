@@ -1,3 +1,8 @@
+"""在候选阶段模拟最终 AAC 混音，测量真实发声起止。
+
+裸 WAV 的边界不等于混音、编码后的边界；这里用于提前发现偏移。
+"""
+
 from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory

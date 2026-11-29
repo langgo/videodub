@@ -1,3 +1,9 @@
+"""任务数据与前处理：源片身份、英文时间轴、参考音和中文译稿。
+
+Line 是贯穿流水线的句段；source.json 记录源片及音轨指纹。
+prepare 生成英文句段，translate 补充译文，JSON 检查点支持续跑。
+"""
+
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
@@ -29,13 +35,20 @@ YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
 
 @dataclass(frozen=True)
 class Line:
+    """不可变的原始句段。
+
+    source_span 是相对于视频零点的时间窗；en 是原文，zh 是字幕稿，
+    zh_spoken 是朗读稿。ref_id 关联 source.json 中的说话人参考音。
+    """
     id: str
     speaker: str
+    # 原声时间窗使用统一视频零点；剪出的参考 WAV 则从自身零点开始。
     source_span: Span
     en: str
+    # 字幕稿与朗读稿分开保存，读音提示还会在 TTS 输入层单独应用。
     zh: str = ""
     zh_spoken: str = ""
-    ref_id: str | None = None
+    ref_id: str | None = None  # 引用 source.json.references 中的 ID，不是文件路径。
 
     def __post_init__(self) -> None:
         Cue(self.id, self.source_span, self.en, self.speaker)
@@ -50,11 +63,13 @@ class Line:
 
 @dataclass(frozen=True)
 class Turn:
+    """说话人检测得到的时间区间；它不等同于识别后的完整句段。"""
     speaker: str
     span: Span
 
 
 class PrepModels(Protocol):
+    """前处理依赖的模型接口，方便用轻量实现测试任务逻辑。"""
     identity: str
 
     def separate(self, audio: Path, vocals: Path, background: Path) -> None: ...
@@ -68,6 +83,7 @@ class Translator(Protocol):
 
 
 def digest(path: Path) -> str:
+    """分块计算文件 SHA-256，按内容识别媒体和缓存，不把大文件一次读入内存。"""
     with path.open("rb") as file:
         result = sha256()
         for chunk in iter(lambda: file.read(1 << 20), b""):
@@ -76,6 +92,7 @@ def digest(path: Path) -> str:
 
 
 def read_json(path: Path, *, snapshot: bytes | None = None) -> dict:
+    """读取 JSON 对象，支持 UTF-8 BOM；snapshot 用于读取已封存的输入字节。"""
     text = path.read_text(encoding="utf-8-sig") if snapshot is None else snapshot.decode("utf-8-sig")
     data = json.loads(text)
     if not isinstance(data, dict):
@@ -84,6 +101,8 @@ def read_json(path: Path, *, snapshot: bytes | None = None) -> dict:
 
 
 def write_json(path: Path, data: object) -> None:
+    """先写同目录临时文件，再替换目标，避免中断留下半份 JSON。"""
+    # 临时文件与目标同目录，替换时不会暴露只写了一半的检查点。
     with NamedTemporaryFile("w", dir=path.parent, prefix=".videodub-", encoding="utf-8", delete=False) as output:
         temp = Path(output.name)
         try:
@@ -104,6 +123,7 @@ def _validated_lines(lines: list[Line]) -> list[Line]:
 
 
 def load_lines(job: Path, *, snapshot: bytes | None = None) -> list[Line]:
+    """从 segments.json 或输入快照恢复 Line，并校验 ID、结构和时间顺序。"""
     data = read_json(job / "segments.json", snapshot=snapshot)
     if data.get("schema") != SCHEMA_VERSION or not isinstance(data.get("lines"), list):
         raise ValueError("invalid segments.json schema")
@@ -140,6 +160,7 @@ def _legacy_source_timeline(job: Path, manifest: dict) -> bool:
 
 
 def load_source(job: Path, *, verify: bool = True, allow_legacy_timeline: bool = False) -> dict:
+    """读取源片清单，默认检查原片和准备音轨是否仍匹配保存的指纹。"""
     manifest = read_json(job / "source.json")
     if manifest.get("schema") != SCHEMA_VERSION:
         raise ValueError("invalid source.json schema")
@@ -295,6 +316,7 @@ def fetch(url: str, job: Path, *, cookies_from_browser: str | None = None) -> Pa
 
 
 def slice_pcm(source: Path, window: Span, dest: Path) -> None:
+    """按视频时间轴上的微秒区间切取内部 PCM；只转换到采样帧，不改变语速。"""
     start, end = _sample(window.start_us), _sample(window.end_us)
     with wave.open(str(source), "rb") as audio, wave.open(str(dest), "wb") as piece:
         if not 0 <= start < end <= audio.getnframes():
@@ -391,6 +413,7 @@ def _speech_lines(stems: Path, models: PrepModels, duration_us: int, job: Path,
 
 
 def _references(stems: Path, lines: list[Line], overlapped: set[str]) -> tuple[list[Line], dict, list[dict]]:
+    """为说话人选择干净参考音；不确定或重叠的句段不作为普通干净参考。"""
     refs, speakers, issues = {}, {}, []
     root = stems / "refs"
     root.mkdir()
@@ -507,6 +530,11 @@ def _upgrade_source_timeline(job: Path, manifest: dict, lines: list[Line], model
 
 
 def prepare(source: Path, job: Path, models: PrepModels) -> list[Line]:
+    """准备任务的原声数据与英文时间轴。
+
+    复用内容指纹匹配的前处理检查点；新任务生成音轨、句段和参考音。
+    返回 Line 列表，同时保存 segments.json、source.json 与 prepared/ 资产。
+    """
     source = source.resolve(strict=True)
     job = job.resolve()
     source_hash = digest(source)
@@ -560,6 +588,11 @@ def prepare(source: Path, job: Path, models: PrepModels) -> list[Line]:
 
 
 def translate(lines: list[Line], model: Translator, *, glossary: dict[str, str] | None = None) -> list[Line]:
+    """补充空白译文，保持原 ID、说话人和时间窗。
+
+    已填内容直接复用，独立数字/字母按字面处理，其余句段尝试批量翻译。
+    返回新 Line 列表；调用方决定何时保存到 segments.json。
+    """
     lines = _validated_lines(lines)
     done: list[Line | None] = [None] * len(lines)
     literals = [letter_sequence(line.en) or decimal_utterance(line.en) or number_utterance(line.en) for line in lines]
@@ -606,6 +639,7 @@ def translate(lines: list[Line], model: Translator, *, glossary: dict[str, str] 
         return result
 
     for i, line in enumerate(lines):
+        # 人工已填的稿件是输入，不重新翻译；独立符号句走确定性的字面读法。
         if line.zh.strip():
             done[i] = line
             progress(i + 1, len(lines), unit="句", detail=f"{line.id} 复用已有译稿", task_done=True, reused=True)
@@ -614,6 +648,7 @@ def translate(lines: list[Line], model: Translator, *, glossary: dict[str, str] 
             progress(i + 1, len(lines), unit="句", detail=f"{line.id} 已按字面处理数字或字母", task_done=True, reused=True)
 
     todo = [i for i, line in enumerate(lines) if done[i] is None]
+    # 模型的批量能力是可选的；异常时转回逐句，最终仍按原索引填回结果。
     translate_many = getattr(model, "translate_many", None)
     batch_size = getattr(model, "translation_batch_size", 1) if callable(translate_many) else 1
     batched = batch_size > 1

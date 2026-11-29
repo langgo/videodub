@@ -1,3 +1,8 @@
+"""在相邻非重叠句段的空白中划定安全时间窗。
+
+不改变原时间轴；候选只能使用事先分配的空白，不能侵占邻句样本。
+"""
+
 from math import ceil
 from typing import Iterable
 
@@ -8,6 +13,7 @@ FIT_ROUNDING_BUFFER_US = 12_000
 
 
 def safe_windows(lines: Iterable[Line], duration_us: int) -> dict[str, Span]:
+    """把非重叠源句的相邻空白各分一半，避免扩展窗口新增样本争抢。"""
     ordered = sorted(lines, key=lambda item: (item.source_span.start_us, item.source_span.end_us, item.id))
     result = {}
     prior_end = 0
@@ -27,6 +33,7 @@ def safe_windows(lines: Iterable[Line], duration_us: int) -> dict[str, Span]:
 
 
 def fitting_window(source: Span, limit: Span, raw_speech_us: int, max_tempo: float) -> Span:
+    """只在已划定的安全窗口内分配额外时长；空白不足时仍返回原时间窗。"""
     duration = source.end_us - source.start_us
     if raw_speech_us <= duration * max_tempo:
         return source

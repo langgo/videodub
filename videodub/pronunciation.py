@@ -1,3 +1,9 @@
+"""只改变 TTS 输入的中文读音提示，不修改字幕和原始朗读稿。
+
+用等长同音汉字引导多音字，最长短语优先，替换一次后不重复匹配。
+每次命中保留原词、替换词和位置，便于缓存校验与听审。
+"""
+
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -23,6 +29,7 @@ class PronunciationHit:
 
 @dataclass(frozen=True)
 class PronunciationInput:
+    """发送给 TTS 的提示文本与命中记录；原始字幕稿仍由 Line 保存。"""
     text: str
     hits: tuple[PronunciationHit, ...]
 
@@ -50,6 +57,7 @@ class PronunciationLexicon:
         return cls(aliases)
 
     def apply(self, text: str) -> PronunciationInput:
+        """一次最长匹配产生等长同音提示，同时记录命中位置，不递归套用替换。"""
         hits = []
 
         def replace(match: re.Match[str]) -> str:
@@ -60,6 +68,7 @@ class PronunciationLexicon:
             return alias
 
         actual = self._pattern.sub(replace, text) if self._pattern else text
+        # 不回写 Line，字幕仍展示原词；hits 让读回和审核知道哪些字只是发音提示。
         return PronunciationInput(actual, tuple(hits))
 
     @property

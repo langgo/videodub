@@ -1,3 +1,9 @@
+"""媒体底层：探测、PCM 混音、视频封装和逐帧验证。
+
+内部 WAV 统一为 48 kHz、双声道、PCM16；一帧包含两个声道的采样值。
+视频时间使用 Fraction 保留精确时基，业务时间在边界处转成整数微秒。
+"""
+
 from array import array
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -18,6 +24,7 @@ import wave
 from .timeline import Cue
 
 SAMPLE_RATE = 48_000
+# CHANNELS 是每个 PCM 帧的采样值数；SAMPLE_WIDTH 是每个采样值的字节数。
 CHANNELS = 2
 SAMPLE_WIDTH = 2
 AAC_AUDIO_ARGS = ("-c:a", "aac", "-b:a", "256k")
@@ -27,6 +34,7 @@ MP4_ROUNDING = Fraction(1, 1_000)
 
 @dataclass(frozen=True)
 class MediaInfo:
+    """容器与视频/音频流的探测信息；时间保留为精确 Fraction 秒数。"""
     video_stream: int
     video_time_base: Fraction
     video_start: Fraction
@@ -50,6 +58,7 @@ class MediaInfo:
 
 @dataclass(frozen=True)
 class AudioPlacement:
+    """一份 PCM 在最终时间轴上的位置；cue 使用微秒，pcm 指向已适配音频。"""
     cue: Cue
     pcm: Path
 
@@ -159,11 +168,13 @@ def probe(path: Path) -> MediaInfo:
 
 
 def _sample(us: int) -> int:
+    """把微秒转成每声道的 PCM 帧序号；不能把它误当作交错双声道数组下标。"""
     return round(Fraction(us * SAMPLE_RATE, 1_000_000))
 
 
 @contextmanager
 def _output(dest: Path) -> Iterator[Path]:
+    """在同目录临时路径完成写入，再用硬链接发布；失败或目标已存在时不覆盖。"""
     if dest.exists() or dest.is_symlink():
         raise FileExistsError(dest)
     with TemporaryDirectory(prefix=".videodub-", dir=dest.parent) as scratch:
@@ -173,6 +184,7 @@ def _output(dest: Path) -> Iterator[Path]:
 
 
 def extract_audio(source: Path, dest: Path) -> None:
+    """以首个视频帧为零点提取统一 PCM，补齐时间线并复核精确采样帧数。"""
     info = probe(source)
     if info.audio_stream is None:
         raise ValueError(f"no audio stream in {source}")
@@ -196,6 +208,7 @@ def _check_wav(sound: wave.Wave_read, path: Path) -> None:
 
 
 def _wav_length(path: Path) -> int:
+    """验证内部 WAV 格式并返回 PCM 帧数，每帧同时包含左右声道。"""
     with wave.open(str(path), "rb") as sound:
         _check_wav(sound, path)
         return sound.getnframes()
@@ -229,6 +242,7 @@ def _little_pcm(samples: array) -> bytes:
 def _blend_block(background: array, overlays: Iterable[tuple[int, array]], position: int, numpy) -> bytes:
     if numpy is not None:
         accum = numpy.asarray(background, dtype=numpy.int64)
+        # 先用宽整数叠加，再检查范围；直接用 int16 相加会先溢出而失去证据。
         for offset, samples in overlays:
             accum[offset:offset + len(samples)] += numpy.asarray(samples)
     else:
@@ -255,6 +269,7 @@ def _overlays(active, position, stop):
 
 def render_audio(segments: Iterable[AudioPlacement], *, duration_us: int,
                  background: Path | None, dest: Path) -> None:
+    """按采样帧分块叠加配音与背景，输出完整时间线；发现 PCM16 溢出时拒绝混音。"""
     if type(duration_us) is not int or _sample(duration_us) <= 0:
         raise ValueError("audio duration must be positive integer microseconds")
     frames = _sample(duration_us)
@@ -324,6 +339,7 @@ def _video_bytes(path: Path) -> str:
 def verify_video(source: Path, target: Path) -> VideoReport:
     # The muxer and final audit inspect the same bytes at different paths.
     # Reuse only in-process evidence tied to both file contents, not a saved report.
+    """按原片和成片的字节指纹复用本进程检查，再确认检查期间文件没有变化。"""
     key = (_video_bytes(source), _video_bytes(target), MP4_ROUNDING)
     with _video_checks_lock:
         report = _video_checks.get(key)
@@ -367,6 +383,7 @@ def _verify_video(source: Path, target: Path) -> VideoReport:
 
 
 def mux(source: Path, sound: Path, target: Path) -> None:
+    """复制原视频轨并替换音轨，处理时基/尾帧边界后再验证画面和时长。"""
     info = probe(source)
     if target.suffix.lower() != ".mp4":
         raise ValueError("mux output must use the .mp4 extension")

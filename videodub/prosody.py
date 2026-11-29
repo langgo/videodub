@@ -1,3 +1,8 @@
+"""提取基频和粗略语调轮廓，供候选排序与音高校正使用。
+
+Hz 是基频单位，st 是相对半音；这些特征不能直接评判中文声调或自然度。
+"""
+
 from dataclasses import dataclass
 from math import log2, sqrt
 from pathlib import Path
@@ -6,6 +11,10 @@ from subprocess import run
 
 @dataclass(frozen=True)
 class PitchProfile:
+    """quantiles_hz 是基频的10/50/90分位值；contour_st 是五段相对半音轮廓。
+
+    缺乏可信有声数据的分段记为 None，不填成零。
+    """
     quantiles_hz: tuple[float, float, float]
     contour_st: tuple[float | None, ...]
 
@@ -27,7 +36,7 @@ def mono_samples(audio: Path, rate: int):
 
 
 def pitch_profile(audio: Path) -> PitchProfile | None:
-    """Estimate voiced F0 and coarse relative motion, not phonetic Mandarin tones."""
+    """估计有声基频和粗略相对运动；不能直接用来判定普通话声调是否正确。"""
     import numpy as np
 
     rate = 8_000

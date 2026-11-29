@@ -1,3 +1,9 @@
+"""识别和保护口述字母、数值及数学表达式。
+
+独立数字/字母句可直接产生中文读法；普通英文句仍由翻译模型处理。
+规范化用于比较同一数值的不同写法，不用于猜测新的数学含义。
+"""
+
 from dataclasses import dataclass
 from decimal import Decimal
 from html import unescape
